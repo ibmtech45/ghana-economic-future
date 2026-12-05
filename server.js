@@ -2,7 +2,6 @@ require('dns').setDefaultResultOrder('ipv4first');
 require('dotenv').config();
 const path = require('path');
 const express = require('express');
-const cors = require('cors');
 const nodemailer = require('nodemailer');
 const { createClient } = require('@supabase/supabase-js');
 const rateLimit = require('express-rate-limit');
@@ -10,11 +9,15 @@ const crypto = require('crypto');
 
 const app = express();
 const port = process.env.PORT || 3000;
+const SITE_URL = (process.env.SITE_URL || 'https://ghanaeconomicfuture.com').replace(/\/$/, '');
+const ADMIN_PASSWORD = String(process.env.ADMIN_PASSWORD || '').trim();
+if (!ADMIN_PASSWORD || ADMIN_PASSWORD.length < 20) {
+  throw new Error('Set ADMIN_PASSWORD to a unique value of at least 20 characters before starting the server.');
+}
 
+// Render terminates TLS at its proxy; trust only the first proxy hop.
 app.set('trust proxy', 1);
-
-app.use(cors());
-app.use(express.json({ limit: '5mb' })); // Allows article images to be saved cleanly
+app.use(express.json({ limit: '5mb', strict: true }));
 
 // Security Headers (blocks clickjacking, MIME sniffing & hides server signature)
 app.use((req, res, next) => {
@@ -22,6 +25,8 @@ app.use((req, res, next) => {
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader('Strict-Transport-Security', 'max-age=31536000');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
   res.removeHeader('X-Powered-By');
   next();
 });
@@ -29,8 +34,27 @@ app.use((req, res, next) => {
 // Brute-force protection for Admin actions (25 attempts per 15 mins per IP)
 const adminLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 25,
+  limit: 10,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
   message: { success: false, message: 'Too many admin attempts. Please wait 15 minutes.' }
+});
+
+function adminAuth(req, res, next) {
+  const candidate = req.body?.password || req.get('x-admin-password') || '';
+  if (!verifyAdminPassword(candidate)) {
+    logSecurityEvent('FAILED_ADMIN_AUTH', req, req.path);
+    return res.status(401).json({ success: false, message: 'Incorrect admin password.' });
+  }
+  next();
+}
+
+const publicApiLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  limit: 30,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  message: { error: 'Too many requests. Please try again later.' }
 });
 
 // Config & Credentials
@@ -38,7 +62,7 @@ const PAYSTACK_SECRET = (process.env.PAYSTACK_SECRET_KEY || '').trim();
 const GEMINI_KEY = (process.env.GEMINI_API_KEY || '').trim();
 const EMAIL_USER = (process.env.EMAIL_USER || 'ibmtech45@gmail.com').trim();
 const EMAIL_PASS = (process.env.EMAIL_PASS || '').trim();
-const ADMIN_PASSWORD = (process.env.ADMIN_PASSWORD || 'Ghana2027!').trim();
+// ADMIN_PASSWORD is validated before routes are registered.
 const INDEXNOW_KEY = 'gef2026indexnow8841';
 
 const SUPABASE_URL = (process.env.SUPABASE_URL || '').trim();
@@ -65,7 +89,7 @@ function verifyAdminPassword(input) {
 }
 
 function logSecurityEvent(event, req, details = '') {
-  const ip = req.headers['x-forwarded-for'] || req.ip || 'unknown';
+  const ip = req.ip || 'unknown';
   console.log(`[SECURITY ${new Date().toISOString()}] ${event} | IP: ${ip}${details ? ' | ' + details : ''}`);
 }
 
@@ -98,7 +122,7 @@ app.get(`/${INDEXNOW_KEY}.txt`, (req, res) => {
 
 // Dynamic Sitemap for Google Search Console
 app.get('/sitemap.xml', async (req, res) => {
-  const siteUrl = `https://${req.get('host')}`;
+  const siteUrl = SITE_URL;
   let urls = [
     `  <url><loc>${siteUrl}/</loc><changefreq>daily</changefreq><priority>1.0</priority></url>`
   ];
@@ -169,16 +193,18 @@ app.get('/api/gallery', async (req, res) => {
 });
 
 // Admin Only: Secure Photo Upload
-app.post('/api/gallery', adminLimiter, async (req, res) => {
+app.post('/api/gallery', adminLimiter, adminAuth, async (req, res) => {
   if (!supabase) return res.status(500).json({ success: false, message: 'Database not connected.' });
 
-  const { password, title, credit, image } = req.body;
-
-  if (!verifyAdminPassword(password)) {
-    logSecurityEvent('FAILED_GALLERY_UPLOAD_AUTH', req);
-    return res.status(401).json({ success: false, message: 'Incorrect admin password.' });
+  const { title, credit, image } = req.body || {};
+  if (typeof title !== 'string' || typeof image !== 'string' || (credit != null && typeof credit !== 'string')) {
+    return res.status(400).json({ success: false, message: 'Caption, credit, and image must be text.' });
   }
-  if (!title || !title.trim() || !image) {
+  if (title.length > 140 || String(credit || '').length > 100) {
+    return res.status(400).json({ success: false, message: 'Caption or credit is too long.' });
+  }
+
+  if (!title.trim() || !image) {
     return res.status(400).json({ success: false, message: 'Photo caption and image file are required.' });
   }
   if (!ALLOWED_IMAGE_REGEX.test(image)) {
@@ -209,14 +235,10 @@ app.post('/api/gallery', adminLimiter, async (req, res) => {
 });
 
 // Admin Only: Delete Photo
-app.delete('/api/gallery/:id', adminLimiter, async (req, res) => {
+app.delete('/api/gallery/:id', adminLimiter, adminAuth, async (req, res) => {
   if (!supabase) return res.status(500).json({ success: false, message: 'Database not connected.' });
 
   const { password } = req.body || {};
-  if (!verifyAdminPassword(password)) {
-    logSecurityEvent('FAILED_GALLERY_DELETE_AUTH', req, `ID: ${req.params.id}`);
-    return res.status(401).json({ success: false, message: 'Incorrect admin password.' });
-  }
 
   try {
     const { error } = await supabase.from('gallery').delete().eq('id', req.params.id);
@@ -230,17 +252,26 @@ app.delete('/api/gallery/:id', adminLimiter, async (req, res) => {
 });
 
 // Publish a new article (Admin Password Protected)
-app.post('/api/articles', async (req, res) => {
+app.post('/api/articles', adminLimiter, adminAuth, async (req, res) => {
   if (!supabase) {
     return res.status(500).json({ success: false, message: 'Supabase credentials are missing in environment variables.' });
   }
 
-  const { password, title, category, summary, content, image } = req.body;
-
-  if (!password || password.trim() !== ADMIN_PASSWORD) {
-    return res.status(401).json({ success: false, message: 'Incorrect admin password.' });
+  const { title, category, summary, content, image } = req.body || {};
+  if (![title, category || '', summary || '', content].every(v => typeof v === 'string')) {
+    return res.status(400).json({ success: false, message: 'Article fields must be text.' });
   }
-  if (!title || !content) {
+  if (title.length > 180 || content.length > 50000 || summary.length > 1000 || category.length > 80) {
+    return res.status(400).json({ success: false, message: 'One or more article fields are too long.' });
+  }
+  if (image && typeof image !== 'string') {
+    return res.status(400).json({ success: false, message: 'Image must be a URL or image data.' });
+  }
+  if (image && !(ALLOWED_IMAGE_REGEX.test(image) || /^https:\/\/[^\s]+$/i.test(image) || /^[A-Za-z0-9_./-]+$/.test(image))) {
+    return res.status(400).json({ success: false, message: 'Use a valid image data URL, HTTPS URL, or local image path.' });
+  }
+
+  if (!title.trim() || !content.trim()) {
     return res.status(400).json({ success: false, message: 'Title and article content are required.' });
   }
 
@@ -291,13 +322,13 @@ app.post('/api/articles', async (req, res) => {
       method: 'POST',
       headers: { 'Content-Type': 'application/json; charset=utf-8' },
       body: JSON.stringify({
-        host: 'ghana-economic-future.onrender.com',
+        host: 'ghanaeconomicfuture.com',
         key: INDEXNOW_KEY,
-        keyLocation: `https://ghana-economic-future.onrender.com/${INDEXNOW_KEY}.txt`,
+        keyLocation: `https://ghanaeconomicfuture.com/${INDEXNOW_KEY}.txt`,
         urlList: [
-          'https://ghana-economic-future.onrender.com/',
-          `https://ghana-economic-future.onrender.com/article/${data.id}`,
-          'https://ghana-economic-future.onrender.com/sitemap.xml'
+          'https://ghanaeconomicfuture.com/',
+          `https://ghanaeconomicfuture.com/article/${data.id}`,
+          'https://ghanaeconomicfuture.com/sitemap.xml'
         ]
       })
     })
@@ -318,7 +349,7 @@ app.post('/api/articles', async (req, res) => {
           included_segments: ['Total Subscriptions'],
           headings: { en: newArticle.title.slice(0, 80) },
           contents: { en: (newArticle.summary || 'New report published on Ghana Economic Future.').slice(0, 140) },
-          url: `https://ghana-economic-future.onrender.com/article/${data.id}`
+          url: `https://ghanaeconomicfuture.com/article/${data.id}`
         })
       })
         .then(r => console.log(`📣 OneSignal push status: ${r.status}`))
@@ -327,7 +358,7 @@ app.post('/api/articles', async (req, res) => {
 
     // Auto-post new article to Telegram Channel
     if (process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID) {
-      const tgText = `📰 *${newArticle.title}*\n\n${newArticle.summary || ''}\n\n🔗 Read more: https://ghana-economic-future.onrender.com/article/${data.id}`;
+      const tgText = `📰 *${newArticle.title}*\n\n${newArticle.summary || ''}\n\n🔗 Read more: https://ghanaeconomicfuture.com/article/${data.id}`;
       fetch(`https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -350,15 +381,11 @@ app.post('/api/articles', async (req, res) => {
 });
 
 // Delete an article (Admin Password Protected)
-app.delete('/api/articles/:id', async (req, res) => {
+app.delete('/api/articles/:id', adminLimiter, adminAuth, async (req, res) => {
   if (!supabase) {
     return res.status(500).json({ success: false, message: 'Supabase credentials are missing in environment variables.' });
   }
 
-  const password = (req.headers['x-admin-password'] || '').trim();
-  if (password !== ADMIN_PASSWORD) {
-    return res.status(401).json({ success: false, message: 'Incorrect admin password.' });
-  }
 
   try {
     const { data, error } = await supabase
@@ -429,7 +456,7 @@ app.get('/article/:id', async (req, res) => {
 
   if (!a) return res.redirect('/');
 
-  const siteUrl = `https://${req.get('host')}`;
+  const siteUrl = SITE_URL;
   let image = a.image || 'portrait.jpg';
   if (image.startsWith('data:')) image = `${siteUrl}/article-image/${a.id}`;
   else if (!/^https?:\/\//i.test(image)) image = `${siteUrl}/${image.replace(/^\//, '')}`;
@@ -524,9 +551,14 @@ app.post('/api/comments', commentLimiter, async (req, res) => {
 // ================= EXISTING ROUTES =================
 
 // 1. Quote / Partnership Request Route
-app.post('/api/quote', async (req, res) => {
+app.post('/api/quote', publicApiLimiter, async (req, res) => {
   try {
-    const { name, phone, service, details } = req.body;
+    const { name, phone, service, details } = req.body || {};
+    if (![name, phone, service, details].every(v => typeof v === 'string') ||
+        name.length > 160 || phone.length > 160 || service.length > 160 || details.length > 4000) {
+      return res.status(400).json({ error: 'Please check the submission fields and length.' });
+    }
+    if (!supabase) return res.status(503).json({ error: 'Submission storage is unavailable.' });
     const { error } = await supabase
       .from('submissions')
       .insert([{ name, phone, service, details }]);
@@ -540,11 +572,8 @@ app.post('/api/quote', async (req, res) => {
 });
 
 // Fetch Submissions (Admin Password Protected)
-app.post('/api/submissions', async (req, res) => {
+app.post('/api/submissions', adminLimiter, adminAuth, async (req, res) => {
   const { password } = req.body;
-  if (!password || password.trim() !== ADMIN_PASSWORD) {
-    return res.status(401).json({ success: false, message: 'Incorrect admin password.' });
-  }
   try {
     const { data, error } = await supabase
       .from('submissions')
@@ -634,14 +663,16 @@ app.get('/api/economy', async (req, res) => {
 });
 
 // 2. Initialize Paystack Payment
-app.post('/api/paystack/initialize', async (req, res) => {
+app.post('/api/paystack/initialize', publicApiLimiter, async (req, res) => {
   const { email, amount, item } = req.body;
 
   if (!PAYSTACK_SECRET) {
     return res.status(500).json({ status: false, message: 'Paystack key is missing in environment variables.' });
   }
-  if (!email || !amount || Number(amount) <= 0) {
-    return res.status(400).json({ status: false, message: 'Valid email and amount are required.' });
+  const numericAmount = Number(amount);
+  if (typeof email !== 'string' || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
+      !Number.isFinite(numericAmount) || numericAmount < 1 || numericAmount > 50000) {
+    return res.status(400).json({ status: false, message: 'Enter a valid email and an amount from 1 to 50,000 GHS.' });
   }
 
   const baseUrl = `${req.protocol}://${req.get('host')}`;
@@ -655,7 +686,7 @@ app.post('/api/paystack/initialize', async (req, res) => {
       },
       body: JSON.stringify({
         email,
-        amount: Math.round(Number(amount) * 100),
+        amount: Math.round(numericAmount * 100),
         callback_url: `${baseUrl}/index.html`,
         metadata: { item: item || 'Ghana Economic Future Support' }
       })
@@ -673,8 +704,11 @@ app.post('/api/paystack/initialize', async (req, res) => {
 });
 
 // 3. Verify Paystack Payment
-app.get('/api/paystack/verify/:reference', async (req, res) => {
+app.get('/api/paystack/verify/:reference', publicApiLimiter, async (req, res) => {
   const { reference } = req.params;
+  if (!/^[A-Za-z0-9._-]{1,100}$/.test(reference) || !PAYSTACK_SECRET) {
+    return res.status(400).json({ verified: false, message: 'Invalid payment reference.' });
+  }
 
   try {
     const response = await fetch(`https://api.paystack.co/transaction/verify/${reference}`, {
@@ -704,8 +738,12 @@ app.get('/api/paystack/verify/:reference', async (req, res) => {
 });
 
 // 4. AI Agent Route (Reads live Supabase articles + Forex + Guides visitors)
-app.post('/api/chat', async (req, res) => {
-  const { message, history } = req.body;
+app.post('/api/chat', publicApiLimiter, async (req, res) => {
+  const { message, history } = req.body || {};
+  const currentMessage = typeof message === 'string' ? message.trim() : '';
+  if (!currentMessage || currentMessage.length > 2000 || (history != null && !Array.isArray(history))) {
+    return res.status(400).json({ reply: 'Please send a message under 2,000 characters.' });
+  }
   console.log('🤖 AI Agent request received');
 
   if (!GEMINI_KEY) {
@@ -726,7 +764,7 @@ app.post('/api/chat', async (req, res) => {
         articlesContext = articles
           .map(
             (a) =>
-              `- "${a.title}" (${a.category || 'Policy'}, ${a.date || ''}): ${a.summary || ''} | Link: https://ghana-economic-future.onrender.com/article/${a.id}`
+              `- "${a.title}" (${a.category || 'Policy'}, ${a.date || ''}): ${a.summary || ''} | Link: https://ghanaeconomicfuture.com/article/${a.id}`
           )
           .join('\n');
       }
@@ -771,7 +809,7 @@ ${forexContext}`
         })
         .filter((m) => m.parts[0].text);
 
-      const currentText = String(message || 'Hello').trim();
+      const currentText = currentMessage;
       normalized.push({ role: 'user', parts: [{ text: currentText }] });
 
       while (normalized.length && normalized[0].role !== 'user') {
@@ -826,12 +864,9 @@ ${forexContext}`
 });
 
 // 4B. Admin Auto-SEO & Social Share Pack Generator (Password Protected)
-app.post('/api/admin/seo-share', async (req, res) => {
+app.post('/api/admin/seo-share', adminLimiter, adminAuth, async (req, res) => {
   const { password, title, category, summary, content, articleUrl } = req.body;
 
-  if (!password || password.trim() !== ADMIN_PASSWORD) {
-    return res.status(401).json({ success: false, message: 'Incorrect admin password.' });
-  }
   if (!GEMINI_KEY) {
     return res.status(500).json({ success: false, message: 'AI key is missing in environment variables.' });
   }
@@ -839,7 +874,7 @@ app.post('/api/admin/seo-share', async (req, res) => {
     return res.status(400).json({ success: false, message: 'Enter a title or article content first.' });
   }
 
-  const link = articleUrl || 'https://ghana-economic-future.onrender.com/#articles';
+  const link = articleUrl || 'https://ghanaeconomicfuture.com/#articles';
   const prompt = `You are an expert Ghanaian digital news editor and SEO strategist for "Ghana's Economic Future".
 Analyze this draft article and return ONLY valid JSON (no markdown, no extra text) with these exact keys:
 {

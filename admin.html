@@ -511,6 +511,12 @@
     document.getElementById('imageFile').addEventListener('change', (e) => {
       const file = e.target.files[0];
       if (!file) { uploadedImageData = ''; return; }
+      if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type) || file.size > 3 * 1024 * 1024) {
+        uploadedImageData = '';
+        e.target.value = '';
+        alert('Choose a JPG, PNG, or WEBP image under 3MB.');
+        return;
+      }
       const reader = new FileReader();
       reader.onload = () => { uploadedImageData = reader.result; };
       reader.readAsDataURL(file);
@@ -528,16 +534,21 @@
         list.innerHTML = articles.map(a => `
           <div class="article-item">
             <div class="article-meta">
-              <h3>${a.title}</h3>
-              <span>${a.category} • ${a.date}</span>
+              <h3>${esc(a.title)}</h3>
+              <span>${esc(a.category)} • ${esc(a.date)}</span>
             </div>
-            <button class="btn-del" onclick="deleteArticle('${a.id}')">Delete</button>
+            <button class="btn-del" type="button" data-article-id="${esc(a.id)}">Delete</button>
           </div>
         `).join('');
       } catch (err) {
-        list.innerHTML = '<p class="err">Could not load articles.</p>';
+        list.textContent = 'Could not load articles.';
       }
     }
+
+    document.getElementById('articlesList').addEventListener('click', (event) => {
+      const button = event.target.closest('[data-article-id]');
+      if (button) deleteArticle(button.dataset.articleId);
+    });
 
     document.getElementById('publishForm').addEventListener('submit', async (e) => {
       e.preventDefault();
