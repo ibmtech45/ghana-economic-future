@@ -2,7 +2,6 @@ require('dns').setDefaultResultOrder('ipv4first');
 require('dotenv').config();
 const path = require('path');
 const express = require('express');
-const nodemailer = require('nodemailer');
 const { createClient } = require('@supabase/supabase-js');
 const rateLimit = require('express-rate-limit');
 const crypto = require('crypto');
@@ -60,8 +59,6 @@ const publicApiLimiter = rateLimit({
 // Config & Credentials
 const PAYSTACK_SECRET = (process.env.PAYSTACK_SECRET_KEY || '').trim();
 const GEMINI_KEY = (process.env.GEMINI_API_KEY || '').trim();
-const EMAIL_USER = (process.env.EMAIL_USER || 'ibmtech45@gmail.com').trim();
-const EMAIL_PASS = (process.env.EMAIL_PASS || '').trim();
 // ADMIN_PASSWORD is validated before routes are registered.
 const INDEXNOW_KEY = 'gef2026indexnow8841';
 
@@ -71,14 +68,6 @@ const SUPABASE_KEY = (process.env.SUPABASE_KEY || '').trim();
 const supabase = SUPABASE_URL && SUPABASE_KEY
   ? createClient(SUPABASE_URL, SUPABASE_KEY)
   : null;
-
-const transporter = nodemailer.createTransport({
-  service: 'gmail',
-  auth: {
-    user: EMAIL_USER,
-    pass: EMAIL_PASS
-  }
-});
 
 // Timing-safe password check + Security Log helper
 function verifyAdminPassword(input) {
@@ -162,7 +151,8 @@ app.get('/api/articles', async (req, res) => {
   try {
     const { data, error } = await supabase
       .from('articles')
-      .select('*')
+      // Limit public responses to fields used by the site.
+      .select('id, title, category, summary, content, image, date, created_at')
       .order('created_at', { ascending: false });
 
     if (error) throw error;
@@ -182,7 +172,7 @@ app.get('/api/gallery', async (req, res) => {
   try {
     const { data, error } = await supabase
       .from('gallery')
-      .select('*')
+      .select('id, title, credit, image, created_at')
       .order('created_at', { ascending: false });
     if (error) throw error;
     res.json(data || []);
@@ -521,19 +511,22 @@ app.get('/api/comments/:articleId', async (req, res) => {
 app.post('/api/comments', commentLimiter, async (req, res) => {
   if (!supabase) return res.status(500).json({ error: 'Database not configured' });
 
-  const { article_id, author_name, comment_text, website } = req.body;
+  const { article_id, author_name, comment_text, website } = req.body || {};
 
   // Honeypot: real users never fill this hidden field, bots do
   if (website) return res.json({ ok: true });
 
-  const name = String(author_name || '').trim();
-  const text = String(comment_text || '').trim();
-  const articleId = String(article_id || '').trim();
+  if ([article_id, author_name, comment_text].some(value => typeof value !== 'string')) {
+    return res.status(400).json({ error: 'Name and comment must be text.' });
+  }
+  const name = author_name.trim();
+  const text = comment_text.trim();
+  const articleId = article_id.trim();
 
   if (!articleId || !name || !text) {
     return res.status(400).json({ error: 'Name and comment are required.' });
   }
-  if (name.length > 50 || text.length > 1000) {
+  if (name.length > 50 || text.length > 1000 || articleId.length > 100) {
     return res.status(400).json({ error: 'Name or comment is too long.' });
   }
 
@@ -675,8 +668,6 @@ app.post('/api/paystack/initialize', publicApiLimiter, async (req, res) => {
     return res.status(400).json({ status: false, message: 'Enter a valid email and an amount from 1 to 50,000 GHS.' });
   }
 
-  const baseUrl = `${req.protocol}://${req.get('host')}`;
-
   try {
     const response = await fetch('https://api.paystack.co/transaction/initialize', {
       method: 'POST',
@@ -687,14 +678,15 @@ app.post('/api/paystack/initialize', publicApiLimiter, async (req, res) => {
       body: JSON.stringify({
         email,
         amount: Math.round(numericAmount * 100),
-        callback_url: `${baseUrl}/index.html`,
-        metadata: { item: item || 'Ghana Economic Future Support' }
+        callback_url: `${SITE_URL}/`,
+        metadata: { item: typeof item === 'string' ? item.trim().slice(0, 120) : 'Ghana Economic Future Support' }
       })
     });
 
     const data = await response.json();
     if (data.status) {
-      console.log(`💳 PAYMENT STARTED: ${amount} GHS by ${email}`);
+      // Keep donor contact details out of application logs.
+      console.log(`💳 PAYMENT STARTED: ${numericAmount} GHS`);
     }
     res.json(data);
   } catch (error) {
@@ -717,10 +709,9 @@ app.get('/api/paystack/verify/:reference', publicApiLimiter, async (req, res) =>
 
     const data = await response.json();
 
-    if (data.status && data.data.status === 'success') {
+    if (data.status && data.data.status === 'success' && data.data.currency === 'GHS') {
       const paidAmount = data.data.amount / 100;
-      const customerEmail = data.data.customer.email;
-      console.log(`💰 PAYMENT VERIFIED: ${paidAmount} from ${customerEmail}`);
+      console.log(`💰 PAYMENT VERIFIED: ${paidAmount} ${data.data.currency}`);
 
       return res.json({
         verified: true,
@@ -741,7 +732,8 @@ app.get('/api/paystack/verify/:reference', publicApiLimiter, async (req, res) =>
 app.post('/api/chat', publicApiLimiter, async (req, res) => {
   const { message, history } = req.body || {};
   const currentMessage = typeof message === 'string' ? message.trim() : '';
-  if (!currentMessage || currentMessage.length > 2000 || (history != null && !Array.isArray(history))) {
+  if (!currentMessage || currentMessage.length > 2000 || (history != null && !Array.isArray(history)) ||
+      (Array.isArray(history) && history.length > 100)) {
     return res.status(400).json({ reply: 'Please send a message under 2,000 characters.' });
   }
   console.log('🤖 AI Agent request received');
@@ -801,13 +793,19 @@ ${forexContext}`
     },
     contents: (() => {
       const normalized = (Array.isArray(history) ? history.slice(-8) : [])
+        .filter((m) => m && typeof m === 'object' && !Array.isArray(m))
         .map((m) => {
           const who = String(m.role || m.who || m.sender || m.from || '').toLowerCase();
           const role = ['model', 'bot', 'assistant', 'ai', 'agent'].includes(who) ? 'model' : 'user';
-          const text = String(m.parts?.[0]?.text || m.text || m.content || m.message || '').trim();
+          const rawText = m.parts?.[0]?.text ?? m.text ?? m.content ?? m.message ?? '';
+          const text = (typeof rawText === 'string' ? rawText : '').trim().slice(0, 2000);
           return { role, parts: [{ text }] };
         })
         .filter((m) => m.parts[0].text);
+
+      while (normalized.reduce((total, item) => total + item.parts[0].text.length, 0) > 8000) {
+        normalized.shift();
+      }
 
       const currentText = currentMessage;
       normalized.push({ role: 'user', parts: [{ text: currentText }] });
