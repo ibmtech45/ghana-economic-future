@@ -14,12 +14,33 @@ if (!ADMIN_PASSWORD || ADMIN_PASSWORD.length < 20) {
   throw new Error('Set ADMIN_PASSWORD to a unique value of at least 20 characters before starting the server.');
 }
 
+// Start CSP in report-only mode. This records violations without blocking page resources.
+const CSP_REPORT_ONLY = [
+  "default-src 'self'",
+  "base-uri 'self'",
+  "object-src 'none'",
+  "frame-ancestors 'self'",
+  "form-action 'self'",
+  "script-src 'self' https://www.googletagmanager.com https://cdn.onesignal.com",
+  "script-src-attr 'none'",
+  "style-src 'self'",
+  "style-src-attr 'none'",
+  "img-src 'self' data: blob: https:",
+  "font-src 'self' data: https://fonts.gstatic.com",
+  "connect-src 'self' https://www.googletagmanager.com https://www.google-analytics.com https://api.onesignal.com https://onesignal.com https://*.onesignal.com https://open.er-api.com https://api.worldbank.org https://api.paystack.co https://generativelanguage.googleapis.com",
+  "worker-src 'self' blob: https://cdn.onesignal.com",
+  "manifest-src 'self'",
+  "frame-src 'self' https://checkout.paystack.com",
+  "report-uri /api/csp-report"
+].join('; ');
+
 // Render terminates TLS at its proxy; trust only the first proxy hop.
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '5mb', strict: true }));
 
 // Security Headers (blocks clickjacking, MIME sniffing & hides server signature)
 app.use((req, res, next) => {
+  res.setHeader('Content-Security-Policy-Report-Only', CSP_REPORT_ONLY);
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -56,6 +77,50 @@ const publicApiLimiter = rateLimit({
   message: { error: 'Too many requests. Please try again later.' }
 });
 
+const cspReportLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  limit: 30,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  message: 'Too many CSP reports.'
+});
+
+app.post(
+  '/api/csp-report',
+  cspReportLimiter,
+  express.json({ type: ['application/csp-report', 'application/reports+json'], limit: '10kb', strict: false }),
+  (req, res) => {
+    const entries = Array.isArray(req.body) ? req.body.slice(0, 5) : [req.body];
+    for (const entry of entries) {
+      const report = entry?.['csp-report'] || entry?.body || entry;
+      if (!report || typeof report !== 'object' || Array.isArray(report)) continue;
+
+      const clean = (value, maxLength = 160) =>
+        typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, maxLength) : '';
+      const directive = clean(report['effective-directive'] || report.effectiveDirective || report['violated-directive']);
+      const rawBlocked = clean(report['blocked-uri'] || report.blockedURL || report.blockedURI, 2048);
+      let blocked = rawBlocked;
+      try {
+        const parsed = new URL(rawBlocked);
+        blocked = `${parsed.origin}${parsed.pathname}`;
+      } catch {
+        blocked = rawBlocked.split(/[?#]/, 1)[0].slice(0, 160);
+      }
+      const rawDocument = clean(report['document-uri'] || report.documentURL, 2048);
+      let page = 'unknown';
+      try {
+        const parsed = new URL(rawDocument);
+        page = `${parsed.origin}${parsed.pathname}`;
+      } catch {}
+
+      if (directive || blocked) {
+        console.warn(`[CSP REPORT] directive=${directive || 'unknown'} blocked=${blocked || 'unknown'} page=${page}`);
+      }
+    }
+    res.status(204).end();
+  }
+);
+
 // Config & Credentials
 const PAYSTACK_SECRET = (process.env.PAYSTACK_SECRET_KEY || '').trim();
 const GEMINI_KEY = (process.env.GEMINI_API_KEY || '').trim();
@@ -63,11 +128,24 @@ const GEMINI_KEY = (process.env.GEMINI_API_KEY || '').trim();
 const INDEXNOW_KEY = 'gef2026indexnow8841';
 
 const SUPABASE_URL = (process.env.SUPABASE_URL || '').trim();
-const SUPABASE_KEY = (process.env.SUPABASE_KEY || '').trim();
+// Privileged client: keep this key only in Render and use it only for trusted server writes/admin actions.
+const SUPABASE_SECRET_KEY = (process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_KEY || '').trim();
+// Public-role client: queries made with this key are subject to Postgres grants and RLS policies.
+const SUPABASE_PUBLISHABLE_KEY = (
+  process.env.SUPABASE_PUBLISHABLE_KEY || process.env.SUPABASE_ANON_KEY || ''
+).trim();
 
-const supabase = SUPABASE_URL && SUPABASE_KEY
-  ? createClient(SUPABASE_URL, SUPABASE_KEY)
+const supabaseAdmin = SUPABASE_URL && SUPABASE_SECRET_KEY
+  ? createClient(SUPABASE_URL, SUPABASE_SECRET_KEY)
   : null;
+// Keep existing production reads working until the public key and read-only policies are configured.
+const supabasePublic = SUPABASE_URL && SUPABASE_PUBLISHABLE_KEY
+  ? createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY)
+  : supabaseAdmin;
+
+if (supabaseAdmin && !SUPABASE_PUBLISHABLE_KEY) {
+  console.warn('SUPABASE_PUBLISHABLE_KEY is not set; public reads temporarily use the privileged server client.');
+}
 
 // Timing-safe password check + Security Log helper
 function verifyAdminPassword(input) {
@@ -116,9 +194,9 @@ app.get('/sitemap.xml', async (req, res) => {
     `  <url><loc>${siteUrl}/</loc><changefreq>daily</changefreq><priority>1.0</priority></url>`
   ];
 
-  if (supabase) {
+  if (supabasePublic) {
     try {
-      const { data } = await supabase
+      const { data } = await supabasePublic
         .from('articles')
         .select('id, created_at')
         .order('created_at', { ascending: false });
@@ -144,12 +222,12 @@ app.get('/sitemap.xml', async (req, res) => {
 
 // Get all published articles
 app.get('/api/articles', async (req, res) => {
-  if (!supabase) {
+  if (!supabasePublic) {
     return res.status(500).json({ error: 'Supabase credentials are missing in environment variables.' });
   }
 
   try {
-    const { data, error } = await supabase
+    const { data, error } = await supabasePublic
       .from('articles')
       // Limit public responses to fields used by the site.
       .select('id, title, category, summary, content, image, date, created_at')
@@ -168,9 +246,9 @@ const ALLOWED_IMAGE_REGEX = /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+
 
 // Public: Fetch all gallery photos
 app.get('/api/gallery', async (req, res) => {
-  if (!supabase) return res.status(500).json({ error: 'Database not connected.' });
+  if (!supabasePublic) return res.status(500).json({ error: 'Database not connected.' });
   try {
-    const { data, error } = await supabase
+    const { data, error } = await supabasePublic
       .from('gallery')
       .select('id, title, credit, image, created_at')
       .order('created_at', { ascending: false });
@@ -184,7 +262,7 @@ app.get('/api/gallery', async (req, res) => {
 
 // Admin Only: Secure Photo Upload
 app.post('/api/gallery', adminLimiter, adminAuth, async (req, res) => {
-  if (!supabase) return res.status(500).json({ success: false, message: 'Database not connected.' });
+  if (!supabaseAdmin) return res.status(500).json({ success: false, message: 'Database not connected.' });
 
   const { title, credit, image } = req.body || {};
   if (typeof title !== 'string' || typeof image !== 'string' || (credit != null && typeof credit !== 'string')) {
@@ -206,7 +284,7 @@ app.post('/api/gallery', adminLimiter, adminAuth, async (req, res) => {
   }
 
   try {
-    const { data, error } = await supabase
+    const { data, error } = await supabaseAdmin
       .from('gallery')
       .insert([{
         title: title.trim().slice(0, 140),
@@ -226,12 +304,12 @@ app.post('/api/gallery', adminLimiter, adminAuth, async (req, res) => {
 
 // Admin Only: Delete Photo
 app.delete('/api/gallery/:id', adminLimiter, adminAuth, async (req, res) => {
-  if (!supabase) return res.status(500).json({ success: false, message: 'Database not connected.' });
+  if (!supabaseAdmin) return res.status(500).json({ success: false, message: 'Database not connected.' });
 
   const { password } = req.body || {};
 
   try {
-    const { error } = await supabase.from('gallery').delete().eq('id', req.params.id);
+    const { error } = await supabaseAdmin.from('gallery').delete().eq('id', req.params.id);
     if (error) throw error;
     logSecurityEvent('GALLERY_PHOTO_DELETED', req, `ID: ${req.params.id}`);
     res.json({ success: true });
@@ -243,7 +321,7 @@ app.delete('/api/gallery/:id', adminLimiter, adminAuth, async (req, res) => {
 
 // Publish a new article (Admin Password Protected)
 app.post('/api/articles', adminLimiter, adminAuth, async (req, res) => {
-  if (!supabase) {
+  if (!supabaseAdmin) {
     return res.status(500).json({ success: false, message: 'Supabase credentials are missing in environment variables.' });
   }
 
@@ -279,7 +357,7 @@ app.post('/api/articles', adminLimiter, adminAuth, async (req, res) => {
   };
 
   try {
-    const { data, error } = await supabase
+    const { data, error } = await supabaseAdmin
       .from('articles')
       .insert([newArticle])
       .select()
@@ -293,7 +371,7 @@ app.post('/api/articles', adminLimiter, adminAuth, async (req, res) => {
     const isImageUrl = /^https?:\/\/.+/i.test(cleanImg);
 
     if (isUploadedImg || isImageUrl) {
-      const { error: galErr } = await supabase.from('gallery').insert([{
+      const { error: galErr } = await supabaseAdmin.from('gallery').insert([{
         title: newArticle.title.slice(0, 140),
         credit: newArticle.category || 'Public Record',
         image: cleanImg
@@ -372,13 +450,13 @@ app.post('/api/articles', adminLimiter, adminAuth, async (req, res) => {
 
 // Delete an article (Admin Password Protected)
 app.delete('/api/articles/:id', adminLimiter, adminAuth, async (req, res) => {
-  if (!supabase) {
+  if (!supabaseAdmin) {
     return res.status(500).json({ success: false, message: 'Supabase credentials are missing in environment variables.' });
   }
 
 
   try {
-    const { data, error } = await supabase
+    const { data, error } = await supabaseAdmin
       .from('articles')
       .delete()
       .eq('id', req.params.id)
@@ -405,9 +483,9 @@ const escapeHtml = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({
 
 // Serves an uploaded (base64) article image as a real image file with accurate Content-Type
 app.get('/article-image/:id', async (req, res) => {
-  if (!supabase) return res.status(404).end();
+  if (!supabasePublic) return res.status(404).end();
 
-  const { data } = await supabase
+  const { data } = await supabasePublic
     .from('articles')
     .select('image')
     .eq('id', req.params.id)
@@ -436,9 +514,9 @@ app.get('/article-image/:id', async (req, res) => {
 
 // Each article gets its own link with its own preview tags
 app.get('/article/:id', async (req, res) => {
-  if (!supabase) return res.redirect('/');
+  if (!supabasePublic) return res.redirect('/');
 
-  const { data: a } = await supabase
+  const { data: a } = await supabasePublic
     .from('articles')
     .select('id, title, summary, image')
     .eq('id', req.params.id)
@@ -491,9 +569,9 @@ const commentLimiter = rateLimit({
 
 // Load comments for one article
 app.get('/api/comments/:articleId', async (req, res) => {
-  if (!supabase) return res.status(500).json({ error: 'Database not configured' });
+  if (!supabasePublic) return res.status(500).json({ error: 'Database not configured' });
 
-  const { data, error } = await supabase
+  const { data, error } = await supabasePublic
     .from('comments')
     .select('id, author_name, comment_text, created_at')
     .eq('article_id', req.params.articleId)
@@ -509,7 +587,7 @@ app.get('/api/comments/:articleId', async (req, res) => {
 
 // Post a comment
 app.post('/api/comments', commentLimiter, async (req, res) => {
-  if (!supabase) return res.status(500).json({ error: 'Database not configured' });
+  if (!supabaseAdmin) return res.status(500).json({ error: 'Database not configured' });
 
   const { article_id, author_name, comment_text, website } = req.body || {};
 
@@ -530,7 +608,7 @@ app.post('/api/comments', commentLimiter, async (req, res) => {
     return res.status(400).json({ error: 'Name or comment is too long.' });
   }
 
-  const { error } = await supabase
+  const { error } = await supabaseAdmin
     .from('comments')
     .insert({ article_id: articleId, author_name: name, comment_text: text });
 
@@ -551,8 +629,8 @@ app.post('/api/quote', publicApiLimiter, async (req, res) => {
         name.length > 160 || phone.length > 160 || service.length > 160 || details.length > 4000) {
       return res.status(400).json({ error: 'Please check the submission fields and length.' });
     }
-    if (!supabase) return res.status(503).json({ error: 'Submission storage is unavailable.' });
-    const { error } = await supabase
+    if (!supabaseAdmin) return res.status(503).json({ error: 'Submission storage is unavailable.' });
+    const { error } = await supabaseAdmin
       .from('submissions')
       .insert([{ name, phone, service, details }]);
 
@@ -568,7 +646,7 @@ app.post('/api/quote', publicApiLimiter, async (req, res) => {
 app.post('/api/submissions', adminLimiter, adminAuth, async (req, res) => {
   const { password } = req.body;
   try {
-    const { data, error } = await supabase
+    const { data, error } = await supabaseAdmin
       .from('submissions')
       .select('*')
       .order('created_at', { ascending: false });
@@ -744,9 +822,9 @@ app.post('/api/chat', publicApiLimiter, async (req, res) => {
 
   // Pull latest published articles from Supabase so the Agent knows your real content
   let articlesContext = 'No published articles loaded.';
-  if (supabase) {
+  if (supabasePublic) {
     try {
-      const { data: articles } = await supabase
+      const { data: articles } = await supabasePublic
         .from('articles')
         .select('id, title, category, summary, date')
         .order('created_at', { ascending: false })
